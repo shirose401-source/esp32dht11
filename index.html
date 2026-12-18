@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Giám sát DHT11 - ESP32</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--text:#1b2430;--muted:#6b7686;--t:#e8590c;--h:#1c7ed6;--line:#e3e7ee;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10141a;--card:#1a2029;--text:#e8edf3;--muted:#8d99a8;--t:#ff922b;--h:#4dabf7;--line:#2a3340;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI",Roboto,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+.wrap{max-width:760px;margin:0 auto}
+h1{font-size:20px;margin:4px 0 2px}
+.sub{color:var(--muted);font-size:13px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dot{width:10px;height:10px;border-radius:50%;background:#999;display:inline-block}
+.dot.on{background:#2f9e44}.dot.off{background:#e03131}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.lbl{color:var(--muted);font-size:13px}
+.val{font-size:40px;font-weight:700;margin-top:4px}
+.val small{font-size:18px;font-weight:500;color:var(--muted)}
+#t .val{color:var(--t)}#h .val{color:var(--h)}
+.mm{color:var(--muted);font-size:12px;margin-top:6px}
+.chart{padding:12px 8px 8px}
+svg{width:100%;height:auto;display:block}
+.leg{display:flex;gap:16px;font-size:12px;color:var(--muted);padding:0 8px 4px}
+.leg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 6px;text-align:left;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:500;font-size:12px}
+.tw{overflow-x:auto}
+h2{font-size:15px;margin:20px 0 8px}
+button{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:13px}
+.err{color:#e03131;font-size:13px;margin:8px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🌡️ Giám sát nhiệt độ - độ ẩm</h1>
+  <div class="sub"><span id="dot" class="dot"></span><span id="status">Đang tải...</span>
+    <button id="btn">Làm mới</button></div>
+  <div id="err" class="err"></div>
+
+  <div class="grid">
+    <div class="card" id="t"><div class="lbl">Nhiệt độ</div><div class="val"><span id="tv">--</span><small> °C</small></div><div class="mm" id="tm"></div></div>
+    <div class="card" id="h"><div class="lbl">Độ ẩm</div><div class="val"><span id="hv">--</span><small> %</small></div><div class="mm" id="hm"></div></div>
+  </div>
+
+  <div class="card chart">
+    <div class="leg"><span><i style="background:var(--t)"></i>Nhiệt độ (°C)</span><span><i style="background:var(--h)"></i>Độ ẩm (%)</span></div>
+    <svg id="chart" viewBox="0 0 700 260"></svg>
+  </div>
+
+  <h2>Lịch sử các lần cập nhật</h2>
+  <div class="card tw"><table>
+    <thead><tr><th>Thời gian</th><th>Nhiệt độ (°C)</th><th>Độ ẩm (%)</th></tr></thead>
+    <tbody id="rows"></tbody></table></div>
+</div>
+
+<script>
+// ====== CẤU HÌNH ======
+const USER = "shirose401-source", REPO = "esp32dht11", FILE = "data.json", BRANCH = "main";
+const REFRESH_MS = 30000;      // tự làm mới mỗi 30 giây
+const ONLINE_LIMIT_S = 120;    // quá 120s không có dữ liệu mới => coi là mất kết nối
+// ======================
+const RAW = `https://raw.githubusercontent.com/${USER}/${REPO}/${BRANCH}/${FILE}`;
+const API = `https://api.github.com/repos/${USER}/${REPO}/contents/${FILE}?ref=${BRANCH}`;
+const $ = id => document.getElementById(id);
+
+function parseTime(s){ // "2026-12-18 10:12:16" -> Date (giờ địa phương)
+  const m = s.match(/(\d+)-(\d+)-(\d+)[ T](\d+):(\d+):(\d+)/);
+  return m ? new Date(+m[1], m[2]-1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
+async function load(){
+  try {
+    const r = await fetch(RAW + "?t=" + Date.now(), {cache:"no-store"});
+    if(!r.ok) throw new Error("raw " + r.status);
+    return await r.json();
+  } catch(e){
+    const r = await fetch(API, {cache:"no-store"});
+    if(!r.ok) throw new Error("GitHub API " + r.status);
+    const j = await r.json();
+    return JSON.parse(decodeURIComponent(escape(atob(j.content.replace(/\n/g,"")))));
+  }
+}
+function draw(data){
+  const svg = $("chart"), W=700, H=260, L=40, R=40, T=12, B=28;
+  const d = data.slice(-60); if(d.length < 2){svg.innerHTML=""; return;}
+  const tv = d.map(x=>x.temperature), hv = d.map(x=>x.humidity);
+  const rng = (a,pad)=>{let lo=Math.min(...a)-pad, hi=Math.max(...a)+pad; if(hi-lo<2){lo-=1;hi+=1} return [lo,hi]};
+  const [t0,t1] = rng(tv,0.5), [h0,h1] = rng(hv,1);
+  const x = i => L + i*(W-L-R)/(d.length-1);
+  const yT = v => T + (1-(v-t0)/(t1-t0))*(H-T-B);
+  const yH = v => T + (1-(v-h0)/(h1-h0))*(H-T-B);
+  const path = (a,f)=>a.map((v,i)=>(i?"L":"M")+x(i).toFixed(1)+" "+f(v).toFixed(1)).join(" ");
+  let g = "";
+  for(let k=0;k<=4;k++){
+    const y = T + k*(H-T-B)/4;
+    g += `<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="var(--line)"/>`;
+    g += `<text x="${L-6}" y="${y+4}" text-anchor="end" font-size="11" fill="var(--t)">${(t1-(t1-t0)*k/4).toFixed(1)}</text>`;
+    g += `<text x="${W-R+6}" y="${y+4}" font-size="11" fill="var(--h)">${(h1-(h1-h0)*k/4).toFixed(0)}</text>`;
+  }
+  const lab = i => d[i].time.slice(11,16);
+  [0, Math.floor((d.length-1)/2), d.length-1].forEach((i,k)=>{
+    g += `<text x="${x(i)}" y="${H-8}" text-anchor="${k==0?"start":k==2?"end":"middle"}" font-size="11" fill="var(--muted)">${lab(i)}</text>`;
+  });
+  g += `<path d="${path(tv,yT)}" fill="none" stroke="var(--t)" stroke-width="2"/>`;
+  g += `<path d="${path(hv,yH)}" fill="none" stroke="var(--h)" stroke-width="2"/>`;
+  svg.innerHTML = g;
+}
+function render(data){
+  if(!Array.isArray(data) || !data.length) throw new Error("data.json rỗng hoặc sai định dạng");
+  const last = data[data.length-1];
+  $("tv").textContent = last.temperature; $("hv").textContent = last.humidity;
+  const tv = data.map(x=>x.temperature), hv = data.map(x=>x.humidity);
+  $("tm").textContent = `Thấp nhất ${Math.min(...tv)} · Cao nhất ${Math.max(...tv)} °C`;
+  $("hm").textContent = `Thấp nhất ${Math.min(...hv)} · Cao nhất ${Math.max(...hv)} %`;
+  const ago = (Date.now() - parseTime(last.time)) / 1000;
+  const on = ago < ONLINE_LIMIT_S;
+  $("dot").className = "dot " + (on ? "on" : "off");
+  $("status").textContent = `Cập nhật lần cuối: ${last.time} (${data.length} bản ghi)` + (on ? "" : " · có thể ESP32 đang offline");
+  $("rows").innerHTML = data.slice(-15).reverse().map(x =>
+    `<tr><td>${x.time}</td><td>${x.temperature}</td><td>${x.humidity}</td></tr>`).join("");
+  draw(data);
+}
+async function refresh(){
+  try { render(await load()); $("err").textContent = ""; }
+  catch(e){ $("err").textContent = "Không tải được dữ liệu: " + e.message; }
+}
+$("btn").onclick = refresh;
+refresh(); setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>
